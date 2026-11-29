@@ -1,0 +1,67 @@
+{
+  "nodes": [
+    {
+      "parameters": {
+        "rule": {
+          "interval": [
+            {
+              "triggerAtHour": 3
+            }
+          ]
+        }
+      },
+      "type": "n8n-nodes-base.scheduleTrigger",
+      "typeVersion": 1.3,
+      "position": [
+        0,
+        0
+      ],
+      "id": "18d7f61f-9b09-44c2-ba93-f601d463a76a",
+      "name": "Schedule Trigger"
+    },
+    {
+      "parameters": {
+        "operation": "deleteRows",
+        "dataTableId": {
+          "__rl": true,
+          "value": "REPLACE_WITH_PROPOSALS_TABLE_ID",
+          "mode": "list",
+          "cachedResultName": "proposals"
+        },
+        "filters": {
+          "conditions": [
+            {
+              "keyName": "expires_at",
+              "condition": "lt",
+              "keyValue": "={{ $now.minus(30, 'days').toISO() }}"
+            }
+          ]
+        },
+        "options": {}
+      },
+      "type": "n8n-nodes-base.dataTable",
+      "typeVersion": 1.1,
+      "position": [
+        176,
+        16
+      ],
+      "id": "d6206fce-55e0-4520-8fc5-199823267ba8",
+      "name": "Delete Old Proposals"
+    }
+  ],
+  "connections": {
+    "Schedule Trigger": {
+      "main": [
+        [
+          {
+            "node": "Delete Old Proposals",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "pinData": {},
+  "meta": {}
+}

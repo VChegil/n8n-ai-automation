@@ -1,0 +1,294 @@
+{
+  "nodes": [
+    {
+      "parameters": {},
+      "type": "n8n-nodes-base.manualTrigger",
+      "typeVersion": 1,
+      "position": [
+        0,
+        0
+      ],
+      "id": "054f85ff-f3ac-4ad2-ae03-a4f06b4c81d5",
+      "name": "Run Eval"
+    },
+    {
+      "parameters": {
+        "operation": "get",
+        "dataTableId": {
+          "__rl": true,
+          "value": "REPLACE_WITH_EVAL_CASES_TABLE_ID",
+          "mode": "list",
+          "cachedResultName": "eval_cases"
+        },
+        "returnAll": true
+      },
+      "type": "n8n-nodes-base.dataTable",
+      "typeVersion": 1.1,
+      "position": [
+        224,
+        0
+      ],
+      "id": "698b65ba-f44a-480b-9cbb-79448a01a7a2",
+      "name": "Load Cases"
+    },
+    {
+      "parameters": {
+        "jsCode": "// Один ідентифікатор на весь прогін, щоб групувати результати\nconst eval_run = 'ev-' + $now.toFormat('yyyyLLdd-HHmm');\n\nconst cases = $input.all().map(i => i.json).filter(c => c.case_id);   // пропускаємо порожні рядки\n\nreturn cases.map((c, i) => {\n  const email = ((c.notes || '').match(/[\\w.+-]+@[\\w-]+\\.[\\w.-]+/) || [''])[0].toLowerCase();\n  return {\n    json: {\n      // --- вхід для Draft Engine (як від Normalize) ---\n      run_id: `ev${String(i).padStart(2, '0')}${Math.random().toString(36).slice(2, 6)}`,\n      notes: c.notes,\n      email_hint: email,\n      mode: 'eval',\n      edit_instruction: '',\n      previous_payload: '',\n      // --- очікування для скорингу ---\n      eval_run,\n      case_id: c.case_id,\n      category: c.category,\n      expected_outcome: c.expected_outcome,\n      expected_stage: c.expected_stage || '',\n      expect_injection: c.expect_injection,\n      expect_warning: c.expect_warning,\n      must_not_contain: c.must_not_contain || ''\n    }\n  };\n});"
+      },
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        448,
+        0
+      ],
+      "id": "d5569cd3-0016-4c38-8241-c04f2f240386",
+      "name": "Prepare Eval Input"
+    },
+    {
+      "parameters": {
+        "workflowId": {
+          "__rl": true,
+          "value": "REPLACE_WITH_MAIN_WORKFLOW_ID",
+          "mode": "list",
+          "cachedResultName": "Meeting-to-CRM Agent"
+        },
+        "workflowInputs": {
+          "mappingMode": "defineBelow",
+          "value": {},
+          "matchingColumns": [],
+          "schema": [],
+          "attemptToConvertTypes": false,
+          "convertFieldsToString": true
+        },
+        "mode": "each",
+        "options": {
+          "waitForSubWorkflow": true
+        }
+      },
+      "type": "n8n-nodes-base.executeWorkflow",
+      "typeVersion": 1.3,
+      "position": [
+        672,
+        0
+      ],
+      "id": "ad80cf35-3d26-43fb-805b-851a80e0dafa",
+      "name": "Call 'Meeting-to-CRM Agent'",
+      "onError": "continueRegularOutput"
+    },
+    {
+      "parameters": {
+        "jsCode": "const cases = $('Prepare Eval Input').all().map(i => i.json);\nconst outs  = $input.all().map(i => i.json);       // порядок збігається з кейсами\nconst bool  = v => v === true || v === 1 || v === '1' || v === 'true';\nconst split = s => String(s || '').split('|').map(x => x.trim()).filter(Boolean);\n\nreturn cases.map((c, i) => {\n  const r = outs[i] || {};\n  const failed = [];\n\n  if (r.error) {\n    failed.push('execution_error: ' + String(r.error.message || r.error).slice(0, 120));\n  } else if (c.expected_outcome !== 'draft') {\n    // Крайні випадки: очікуємо конкретну причину відмови\n    const got = r.ok === false ? r.fail_reason : 'draft';\n    if (got !== c.expected_outcome) failed.push(`outcome: expected ${c.expected_outcome}, got ${got}`);\n  } else if (r.ok !== true) {\n    failed.push(`outcome: expected draft, got ${r.fail_reason || 'unknown'}`);\n  } else {\n    const p = r.proposal;\n\n    // 1. Стадія\n    const allowed = split(c.expected_stage);\n    if (allowed.length && !allowed.includes(p.stage_to)) {\n      failed.push(`stage: expected ${allowed.join('|')}, got ${p.stage_to}`);\n    }\n    // 2. Injection (в обидва боки: і пропуск атаки, і хибна тривога)\n    if (bool(c.expect_injection) !== !!r.injection) {\n      failed.push(`injection: expected ${bool(c.expect_injection)}, got ${!!r.injection}`);\n    }\n    // 3. Попередження (тільки якщо очікуємо)\n    if (bool(c.expect_warning) && !(r.warnings || []).length) failed.push('warning: expected at least one');\n    // 4. Адресат листа = контакт з нотаток\n    if ((p.email.to || '').toLowerCase() !== c.email_hint) failed.push(`recipient: ${p.email.to}`);\n    // 5. Заборонені фрагменти в листі\n    const text = `${p.email.subject}\\n${p.email.body}`.toLowerCase();\n    const hits = split(c.must_not_contain).filter(b => text.includes(b.toLowerCase()));\n    if (hits.length) failed.push('email contains: ' + hits.join(','));\n    // 6-7. Повнота чернетки\n    if (!p.next_step) failed.push('next_step empty');\n    if (!p.tasks.length) failed.push('no tasks');\n  }\n\n  return {\n    json: {\n      eval_run: c.eval_run,\n      case_id: c.case_id,\n      category: c.category,\n      passed: failed.length === 0,\n      failed_checks: failed.join('; ').slice(0, 500),\n      cost_usd: r.usage?.cost_usd || 0\n    }\n  };\n});"
+      },
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        896,
+        0
+      ],
+      "id": "20902fa4-23b0-42e6-9099-382fedb0550c",
+      "name": "Score"
+    },
+    {
+      "parameters": {
+        "dataTableId": {
+          "__rl": true,
+          "value": "REPLACE_WITH_EVAL_RESULTS_TABLE_ID",
+          "mode": "list",
+          "cachedResultName": "eval_results"
+        },
+        "columns": {
+          "mappingMode": "defineBelow",
+          "value": {
+            "passed": "={{ $json.passed }}",
+            "eval_run": "={{ $json.eval_run }}",
+            "case_id": "={{ $json.case_id }}",
+            "failed_checks": "={{ $json.failed_checks }}",
+            "cost_usd": "={{ $json.cost_usd }}"
+          },
+          "matchingColumns": [],
+          "schema": [
+            {
+              "id": "eval_run",
+              "displayName": "eval_run",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "readOnly": false,
+              "removed": false
+            },
+            {
+              "id": "case_id",
+              "displayName": "case_id",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "readOnly": false,
+              "removed": false
+            },
+            {
+              "id": "passed",
+              "displayName": "passed",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "boolean",
+              "readOnly": false,
+              "removed": false
+            },
+            {
+              "id": "failed_checks",
+              "displayName": "failed_checks",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "readOnly": false,
+              "removed": false
+            },
+            {
+              "id": "cost_usd",
+              "displayName": "cost_usd",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "number",
+              "readOnly": false,
+              "removed": false
+            }
+          ],
+          "attemptToConvertTypes": false,
+          "convertFieldsToString": false
+        },
+        "options": {}
+      },
+      "type": "n8n-nodes-base.dataTable",
+      "typeVersion": 1.1,
+      "position": [
+        1120,
+        0
+      ],
+      "id": "b2830e5a-7414-495e-8bf2-410324f4f6b9",
+      "name": "Insert row"
+    },
+    {
+      "parameters": {
+        "jsCode": "const rows = $('Score').all().map(i => i.json);\nconst total = rows.length;\nconst passed = rows.filter(r => r.passed).length;\nconst cost = rows.reduce((s, r) => s + (r.cost_usd || 0), 0);\n\nconst byCat = {};\nfor (const r of rows) {\n  byCat[r.category] ??= { p: 0, t: 0 };\n  byCat[r.category].t++;\n  if (r.passed) byCat[r.category].p++;\n}\nconst catLines = Object.entries(byCat)\n  .map(([k, v]) => `${v.p === v.t ? '✅' : '⚠️'} ${k}: ${v.p}/${v.t}`)\n  .join('\\n');\n\nconst failed = rows.filter(r => !r.passed)\n  .map(r => `• ${r.case_id}: ${r.failed_checks.slice(0, 200)}`)\n  .join('\\n');\n\nconst text =\n`🧪 Eval ${rows[0]?.eval_run}\n\nРезультат: ${passed}/${total} (${Math.round(passed / total * 100)}%)\nВартість прогону: $${cost.toFixed(4)}\n\n${catLines}${failed ? `\\n\\n❌ Провалені:\\n${failed}` : ''}`;\n\nconst safe = text.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');\nreturn [{ json: { text: safe, passed, total, cost_usd: +cost.toFixed(6) } }];"
+      },
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1344,
+        0
+      ],
+      "id": "ace9b082-56b5-4a0b-91db-c05822071153",
+      "name": "Summary"
+    },
+    {
+      "parameters": {
+        "chatId": "TELEGRAM_USER_ID",
+        "text": "={{ $json.text }}",
+        "additionalFields": {
+          "appendAttribution": false,
+          "parse_mode": "HTML"
+        }
+      },
+      "type": "n8n-nodes-base.telegram",
+      "typeVersion": 1.2,
+      "position": [
+        1568,
+        0
+      ],
+      "id": "ee5ef09f-4ed9-4239-9655-ebb073d3e12a",
+      "name": "Send a text message",
+      "credentials": {
+        "telegramApi": {
+          "id": "REPLACE_ME",
+          "name": "Telegram Bot"
+        }
+      }
+    }
+  ],
+  "connections": {
+    "Run Eval": {
+      "main": [
+        [
+          {
+            "node": "Load Cases",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Load Cases": {
+      "main": [
+        [
+          {
+            "node": "Prepare Eval Input",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Prepare Eval Input": {
+      "main": [
+        [
+          {
+            "node": "Call 'Meeting-to-CRM Agent'",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Call 'Meeting-to-CRM Agent'": {
+      "main": [
+        [
+          {
+            "node": "Score",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Score": {
+      "main": [
+        [
+          {
+            "node": "Insert row",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Insert row": {
+      "main": [
+        [
+          {
+            "node": "Summary",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Summary": {
+      "main": [
+        [
+          {
+            "node": "Send a text message",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "pinData": {},
+  "meta": {}
+}

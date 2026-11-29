@@ -15,6 +15,7 @@ Each workflow demonstrates a different automation pattern — webhook triggers, 
 | [✍️ Content Brief Generator](./clickup-content-brief) | Auto-generates a content brief when a tag is added to a ClickUp task | ClickUp Webhook · Claude · Google Docs |
 | [▶️ YouTube Summary Bot + Video Memory](./youtube-summary-telegram-bot) | Telegram bot that summarizes YouTube videos and stores them in a self-hosted vector DB, searchable from Claude via MCP with timestamped sources | Telegram · TranscriptAPI · OpenAI · Gemini · Qdrant · MCP |
 | [🎯 AI Lead Qualifier](./ai-lead-qualifier) | Scores inbound form leads with Claude, researches the company (website or Tavily web search), upserts to HubSpot, alerts hot leads in Telegram and drafts a personal Gmail reply · [🎬 Demo](https://www.youtube.com/watch?v=CifSRJV4Qg4) | Tally · Claude · Tavily · HubSpot · Telegram · Gmail |
+| [🤝 Meeting-to-CRM Agent](./meeting-to-crm-agent) | Turns sales-call notes from Slack or Telegram into a HubSpot update (note, deal stage, tasks) and a Gmail follow-up draft, with human approval, prompt-injection guardrails and a 24-case eval suite · [🎬 Demo](https://youtu.be/r3XHaXfBSAw) | Slack · Telegram · Claude · HubSpot · Gmail |
 
 *More workflows coming — focused on agency, content, and SaaS automation use cases.*
 

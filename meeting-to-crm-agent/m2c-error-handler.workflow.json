@@ -1,0 +1,78 @@
+{
+  "nodes": [
+    {
+      "parameters": {},
+      "type": "n8n-nodes-base.errorTrigger",
+      "typeVersion": 1,
+      "position": [
+        0,
+        0
+      ],
+      "id": "d1142a33-99bd-4b10-9223-1b811c55a596",
+      "name": "Error Trigger"
+    },
+    {
+      "parameters": {
+        "jsCode": "// Формуємо коротке сповіщення про помилку для адміна\nconst e = $input.first().json;\nif (e.execution?.lastNodeExecuted === 'Call Draft Engine') return [];\nconst esc = s => String(s ?? '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');\n\nconst msg = String(e.execution?.error?.message || 'Unknown error').slice(0, 500);\nconst url = e.execution?.url || '';\n\nconst text =\n`🚨 <b>Помилка у workflow</b>\n\n<b>Workflow:</b> ${esc(e.workflow?.name)}\n<b>Нода:</b> ${esc(e.execution?.lastNodeExecuted || '—')}\n<b>Помилка:</b> <code>${esc(msg)}</code>\n<b>Час:</b> ${new Date().toISOString().slice(0, 19).replace('T', ' ')} UTC` +\n(url ? `\\n\\n<a href=\"${esc(url)}\">Відкрити execution</a>` : '');\n\nreturn [{ json: { text } }];"
+      },
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        208,
+        0
+      ],
+      "id": "a7f5a14a-d909-4585-adb9-26c65e4b694d",
+      "name": "Format Error"
+    },
+    {
+      "parameters": {
+        "chatId": "TELEGRAM_USER_ID",
+        "text": "={{ $json.text }}",
+        "additionalFields": {
+          "appendAttribution": false,
+          "parse_mode": "HTML"
+        }
+      },
+      "type": "n8n-nodes-base.telegram",
+      "typeVersion": 1.2,
+      "position": [
+        416,
+        0
+      ],
+      "id": "e4931938-1a37-4003-a1c5-4fd225fb183c",
+      "name": "Send a text message",
+      "credentials": {
+        "telegramApi": {
+          "id": "REPLACE_ME",
+          "name": "Telegram Alert Bot"
+        }
+      }
+    }
+  ],
+  "connections": {
+    "Error Trigger": {
+      "main": [
+        [
+          {
+            "node": "Format Error",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Format Error": {
+      "main": [
+        [
+          {
+            "node": "Send a text message",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "pinData": {},
+  "meta": {}
+}
