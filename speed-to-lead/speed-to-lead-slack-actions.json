@@ -1,0 +1,1648 @@
+{
+  "nodes": [
+    {
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "stl-actions-CHANGE-ME",
+        "authentication": "headerAuth",
+        "options": {}
+      },
+      "id": "ef280ad6-9386-4a7e-ad27-2c296e1268a7",
+      "name": "Webhook (from M2C Slack handler)",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2,
+      "position": [
+        0,
+        688
+      ],
+      "credentials": {
+        "httpHeaderAuth": {
+          "id": "",
+          "name": "STL internal key"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "assignments": {
+          "assignments": [
+            {
+              "id": "5b692655-4bd3-48cc-8153-96f73f6f71f9",
+              "name": "allowed_slack_user_ids",
+              "value": "",
+              "type": "string"
+            }
+          ]
+        },
+        "includeOtherFields": true,
+        "options": {}
+      },
+      "id": "650291c9-5632-4e9c-a801-3157136036b9",
+      "name": "Config",
+      "type": "n8n-nodes-base.set",
+      "typeVersion": 3.4,
+      "position": [
+        224,
+        688
+      ]
+    },
+    {
+      "parameters": {
+        "mode": "runOnceForEachItem",
+        "jsCode": "// Parse forwarded Slack button: data = \"stl_approve:<run_id>\"\nconst b = $json.body || {};\nconst [raw, run_id] = String(b.data || '').split(':');\nconst action = String(raw || '').replace(/^stl_/, '');\nconst valid = ['approve', 'edit', 'reject'].includes(action) && /^[a-z0-9]{6,16}$/.test(run_id || '');\nreturn { json: { action: valid ? action : 'invalid', run_id: valid ? run_id : '', user_id: String(b.user_id || ''), channel: String(b.chat_ref || ''), ts: String(b.message_ref || ''), clicked_at: new Date().toISOString() } };\n"
+      },
+      "id": "d3f8a2d1-9288-4bdf-b91c-41831ba51f09",
+      "name": "Parse action",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        448,
+        688
+      ]
+    },
+    {
+      "parameters": {
+        "operation": "get",
+        "dataTableId": {
+          "__rl": true,
+          "value": "DATA_TABLE_ID",
+          "mode": "list",
+          "cachedResultName": "proposals",
+          "cachedResultUrl": "/projects/PROJECT_ID/datatables/DATA_TABLE_ID"
+        },
+        "filters": {
+          "conditions": [
+            {
+              "keyName": "run_id",
+              "keyValue": "={{ $json.run_id }}"
+            }
+          ]
+        },
+        "returnAll": true
+      },
+      "type": "n8n-nodes-base.dataTable",
+      "typeVersion": 1.1,
+      "position": [
+        672,
+        688
+      ],
+      "id": "06f5dfda-a99b-4646-88ce-73945089239f",
+      "name": "Load proposal",
+      "retryOnFail": false,
+      "alwaysOutputData": true
+    },
+    {
+      "parameters": {
+        "jsCode": "// Validate the proposal before acting (idempotent: only 'pending' can be acted on).\nconst cfg = $('Config').first().json;\nconst cb = $('Parse action').first().json;\nconst rows = $input.all().map(i => i.json).filter(r => r && r.run_id === cb.run_id && r.source === 'speed_to_lead');\nconst latest = rows.sort((a, b) => (b.version || 0) - (a.version || 0))[0];\nconst allowed = String(cfg.allowed_slack_user_ids || '').split(/[\\s,]+/).filter(Boolean);\nlet reason = '';\nif (cb.action === 'invalid') reason = 'Unknown action';\nelse if (!latest) reason = 'Draft not found';\nelse if (allowed.length && !allowed.includes(cb.user_id)) reason = 'You are not allowed to act on lead replies';\nelse if (latest.status !== 'pending') reason = `Already handled (status: ${latest.status})`;\nelse if (new Date(latest.expires_at) < new Date()) reason = 'Draft expired (older than 24 h) — reply manually';\nlet p = null;\ntry { p = latest ? JSON.parse(latest.payload) : null; } catch (e) { reason = reason || 'Draft data is corrupted'; }\nif (!reason && cb.action !== 'reject' && (!p || !p.body || !p.to)) reason = 'Draft has no text — reply manually';\nreturn [{ json: { ...cb, ok: !reason, reason, row_id: latest ? latest.id : null, contact_id: latest ? String(latest.contact_id || '') : '', p } }];\n"
+      },
+      "id": "16ee79f5-eb90-471c-bc1f-450e27a8623d",
+      "name": "Check proposal",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        896,
+        688
+      ]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "loose",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "67b99d98-4265-4462-a81c-5dcc05709e80",
+              "leftValue": "={{ $json.ok === true }}",
+              "rightValue": "",
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "looseTypeValidation": true,
+        "options": {}
+      },
+      "id": "5f961dd2-c65d-44c0-9d31-af42e52b2134",
+      "name": "Proposal ok?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        1120,
+        688
+      ]
+    },
+    {
+      "parameters": {
+        "mode": "runOnceForEachItem",
+        "jsCode": "// Tell the clicker why nothing happened (thread reply, original message untouched).\nconst c = $json;\nreturn { json: { method: 'chat.postMessage', body: { channel: c.channel, thread_ts: c.ts, text: `⚠️ ${c.reason}` } } };\n"
+      },
+      "id": "94674705-0b45-43c6-9256-bbe5f7d06046",
+      "name": "Build reason reply",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1344,
+        896
+      ]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "={{ 'https://slack.com/api/' + $json.method }}",
+        "authentication": "predefinedCredentialType",
+        "nodeCredentialType": "slackApi",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify($json.body) }}",
+        "options": {
+          "timeout": 20000
+        }
+      },
+      "id": "1a583438-cb58-4390-a8af-8b6426e17438",
+      "name": "Slack: reason",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        1568,
+        896
+      ],
+      "retryOnFail": true,
+      "maxTries": 2,
+      "waitBetweenTries": 1000,
+      "credentials": {
+        "slackApi": {
+          "id": "",
+          "name": "Slack Bot"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "rules": {
+          "values": [
+            {
+              "conditions": {
+                "options": {
+                  "caseSensitive": true,
+                  "leftValue": "",
+                  "typeValidation": "strict",
+                  "version": 2
+                },
+                "conditions": [
+                  {
+                    "id": "2be1d3d5-7a4d-432c-a585-5ad5a36de0be",
+                    "leftValue": "={{ $json.action }}",
+                    "rightValue": "approve",
+                    "operator": {
+                      "type": "string",
+                      "operation": "equals"
+                    }
+                  }
+                ],
+                "combinator": "and"
+              },
+              "renameOutput": true,
+              "outputKey": "approve"
+            },
+            {
+              "conditions": {
+                "options": {
+                  "caseSensitive": true,
+                  "leftValue": "",
+                  "typeValidation": "strict",
+                  "version": 2
+                },
+                "conditions": [
+                  {
+                    "id": "b5ad415a-cf21-4737-aa01-ce8da78711dd",
+                    "leftValue": "={{ $json.action }}",
+                    "rightValue": "edit",
+                    "operator": {
+                      "type": "string",
+                      "operation": "equals"
+                    }
+                  }
+                ],
+                "combinator": "and"
+              },
+              "renameOutput": true,
+              "outputKey": "edit"
+            },
+            {
+              "conditions": {
+                "options": {
+                  "caseSensitive": true,
+                  "leftValue": "",
+                  "typeValidation": "strict",
+                  "version": 2
+                },
+                "conditions": [
+                  {
+                    "id": "9fc32096-7881-4dba-b60e-6d0daf379ad7",
+                    "leftValue": "={{ $json.action }}",
+                    "rightValue": "reject",
+                    "operator": {
+                      "type": "string",
+                      "operation": "equals"
+                    }
+                  }
+                ],
+                "combinator": "and"
+              },
+              "renameOutput": true,
+              "outputKey": "reject"
+            }
+          ]
+        },
+        "options": {}
+      },
+      "id": "213ff25c-8c59-44d1-aa1c-b5ad59cb072f",
+      "name": "Action",
+      "type": "n8n-nodes-base.switch",
+      "typeVersion": 3.2,
+      "position": [
+        1344,
+        496
+      ]
+    },
+    {
+      "parameters": {
+        "operation": "update",
+        "dataTableId": {
+          "__rl": true,
+          "value": "DATA_TABLE_ID",
+          "mode": "list",
+          "cachedResultName": "proposals",
+          "cachedResultUrl": "/projects/PROJECT_ID/datatables/DATA_TABLE_ID"
+        },
+        "filters": {
+          "conditions": [
+            {
+              "keyValue": "={{ $('Check proposal').first().json.row_id }}"
+            }
+          ]
+        },
+        "columns": {
+          "mappingMode": "defineBelow",
+          "value": {
+            "status": "approving"
+          },
+          "matchingColumns": [],
+          "schema": [
+            {
+              "id": "run_id",
+              "displayName": "run_id",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "readOnly": false,
+              "removed": true
+            },
+            {
+              "id": "version",
+              "displayName": "version",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "number",
+              "readOnly": false,
+              "removed": true
+            },
+            {
+              "id": "status",
+              "displayName": "status",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "readOnly": false,
+              "removed": false
+            },
+            {
+              "id": "source",
+              "displayName": "source",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "readOnly": false,
+              "removed": true
+            },
+            {
+              "id": "contact_id",
+              "displayName": "contact_id",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "readOnly": false,
+              "removed": true
+            },
+            {
+              "id": "deal_id",
+              "displayName": "deal_id",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "readOnly": false,
+              "removed": true
+            },
+            {
+              "id": "payload",
+              "displayName": "payload",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "readOnly": false,
+              "removed": true
+            },
+            {
+              "id": "notes_hash",
+              "displayName": "notes_hash",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "readOnly": false,
+              "removed": true
+            },
+            {
+              "id": "injection_flag",
+              "displayName": "injection_flag",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "boolean",
+              "readOnly": false,
+              "removed": true
+            },
+            {
+              "id": "expires_at",
+              "displayName": "expires_at",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "dateTime",
+              "readOnly": false,
+              "removed": true
+            }
+          ],
+          "attemptToConvertTypes": false,
+          "convertFieldsToString": false
+        },
+        "options": {}
+      },
+      "type": "n8n-nodes-base.dataTable",
+      "typeVersion": 1.1,
+      "position": [
+        1568,
+        144
+      ],
+      "id": "d3792c93-5ad9-441f-9143-f193fda4e78b",
+      "name": "Mark approving"
+    },
+    {
+      "parameters": {
+        "sendTo": "={{ $('Check proposal').first().json.p.to }}",
+        "subject": "={{ $('Check proposal').first().json.p.subject }}",
+        "emailType": "text",
+        "message": "={{ $('Check proposal').first().json.p.body }}",
+        "options": {
+          "appendAttribution": false
+        }
+      },
+      "id": "bd364a13-d782-4bc8-971a-e671a3588bd8",
+      "name": "Gmail: send reply",
+      "type": "n8n-nodes-base.gmail",
+      "typeVersion": 2.2,
+      "position": [
+        1792,
+        144
+      ],
+      "credentials": {
+        "gmailOAuth2": {
+          "id": "",
+          "name": "Gmail"
+        }
+      },
+      "onError": "continueErrorOutput"
+    },
+    {
+      "parameters": {
+        "method": "PATCH",
+        "url": "={{ 'https://api.hubapi.com/crm/v3/objects/contacts/' + $('Check proposal').first().json.contact_id }}",
+        "authentication": "predefinedCredentialType",
+        "nodeCredentialType": "hubspotAppToken",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ properties: { last_auto_reply_at: String(Date.now()) } }) }}",
+        "options": {
+          "timeout": 20000
+        }
+      },
+      "id": "26bd7a2a-b771-4140-b7d6-8c319924fda8",
+      "name": "HS: mark replied",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        2016,
+        80
+      ],
+      "retryOnFail": true,
+      "maxTries": 2,
+      "waitBetweenTries": 1000,
+      "credentials": {
+        "hubspotAppToken": {
+          "id": "",
+          "name": "HubSpot App Token"
+        }
+      },
+      "onError": "continueErrorOutput"
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "https://api.hubapi.com/crm/v3/objects/notes",
+        "authentication": "predefinedCredentialType",
+        "nodeCredentialType": "hubspotAppToken",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ properties: { hs_timestamp: new Date().toISOString(), hs_note_body: '<p><strong>Reply sent after approval in Slack</strong></p><p>Subject: ' + $('Check proposal').first().json.p.subject.replace(/[<>&]/g, '') + '</p><p>' + $('Check proposal').first().json.p.body.replace(/[<>&]/g, '').replace(/\\n/g, '<br>') + '</p>' }, associations: [{ to: { id: String($('Check proposal').first().json.contact_id) }, types: [{ associationCategory: 'HUBSPOT_DEFINED', associationTypeId: 202 }] }] }) }}",
+        "options": {
+          "timeout": 20000
+        }
+      },
+      "id": "a969bf40-d6f4-490f-b90f-3257bb16cb8c",
+      "name": "HS: note reply sent",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        2240,
+        32
+      ],
+      "retryOnFail": true,
+      "maxTries": 2,
+      "waitBetweenTries": 1000,
+      "credentials": {
+        "hubspotAppToken": {
+          "id": "",
+          "name": "HubSpot App Token"
+        }
+      },
+      "onError": "continueErrorOutput"
+    },
+    {
+      "parameters": {
+        "operation": "update",
+        "dataTableId": {
+          "__rl": true,
+          "value": "DATA_TABLE_ID",
+          "mode": "list",
+          "cachedResultName": "proposals",
+          "cachedResultUrl": "/projects/PROJECT_ID/datatables/DATA_TABLE_ID"
+        },
+        "filters": {
+          "conditions": [
+            {
+              "keyValue": "={{ $('Check proposal').first().json.row_id }}"
+            }
+          ]
+        },
+        "columns": {
+          "mappingMode": "defineBelow",
+          "value": {
+            "status": "sent"
+          },
+          "matchingColumns": [],
+          "schema": [
+            {
+              "id": "run_id",
+              "displayName": "run_id",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "readOnly": false,
+              "removed": true
+            },
+            {
+              "id": "version",
+              "displayName": "version",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "number",
+              "readOnly": false,
+              "removed": true
+            },
+            {
+              "id": "status",
+              "displayName": "status",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "readOnly": false,
+              "removed": false
+            },
+            {
+              "id": "source",
+              "displayName": "source",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "readOnly": false,
+              "removed": true
+            },
+            {
+              "id": "contact_id",
+              "displayName": "contact_id",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "readOnly": false,
+              "removed": true
+            },
+            {
+              "id": "deal_id",
+              "displayName": "deal_id",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "readOnly": false,
+              "removed": true
+            },
+            {
+              "id": "payload",
+              "displayName": "payload",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "readOnly": false,
+              "removed": true
+            },
+            {
+              "id": "notes_hash",
+              "displayName": "notes_hash",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "readOnly": false,
+              "removed": true
+            },
+            {
+              "id": "injection_flag",
+              "displayName": "injection_flag",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "boolean",
+              "readOnly": false,
+              "removed": true
+            },
+            {
+              "id": "expires_at",
+              "displayName": "expires_at",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "dateTime",
+              "readOnly": false,
+              "removed": true
+            }
+          ],
+          "attemptToConvertTypes": false,
+          "convertFieldsToString": false
+        },
+        "options": {}
+      },
+      "type": "n8n-nodes-base.dataTable",
+      "typeVersion": 1.1,
+      "position": [
+        2464,
+        80
+      ],
+      "id": "7e43bd82-43f2-4c39-b21b-60f2d05b6132",
+      "name": "Mark sent"
+    },
+    {
+      "parameters": {
+        "mode": "runOnceForEachItem",
+        "jsCode": "return { json: { _outcome: 'sent' } };\n"
+      },
+      "id": "941d8bfc-b870-4616-b68d-085b07af2052",
+      "name": "Outcome: sent",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        2688,
+        80
+      ]
+    },
+    {
+      "parameters": {
+        "operation": "update",
+        "dataTableId": {
+          "__rl": true,
+          "value": "DATA_TABLE_ID",
+          "mode": "list",
+          "cachedResultName": "proposals",
+          "cachedResultUrl": "/projects/PROJECT_ID/datatables/DATA_TABLE_ID"
+        },
+        "filters": {
+          "conditions": [
+            {
+              "keyValue": "={{ $('Check proposal').first().json.row_id }}"
+            }
+          ]
+        },
+        "columns": {
+          "mappingMode": "defineBelow",
+          "value": {
+            "status": "failed"
+          },
+          "matchingColumns": [],
+          "schema": [
+            {
+              "id": "run_id",
+              "displayName": "run_id",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "readOnly": false,
+              "removed": true
+            },
+            {
+              "id": "version",
+              "displayName": "version",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "number",
+              "readOnly": false,
+              "removed": true
+            },
+            {
+              "id": "status",
+              "displayName": "status",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "readOnly": false,
+              "removed": false
+            },
+            {
+              "id": "source",
+              "displayName": "source",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "readOnly": false,
+              "removed": true
+            },
+            {
+              "id": "contact_id",
+              "displayName": "contact_id",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "readOnly": false,
+              "removed": true
+            },
+            {
+              "id": "deal_id",
+              "displayName": "deal_id",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "readOnly": false,
+              "removed": true
+            },
+            {
+              "id": "payload",
+              "displayName": "payload",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "readOnly": false,
+              "removed": true
+            },
+            {
+              "id": "notes_hash",
+              "displayName": "notes_hash",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "readOnly": false,
+              "removed": true
+            },
+            {
+              "id": "injection_flag",
+              "displayName": "injection_flag",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "boolean",
+              "readOnly": false,
+              "removed": true
+            },
+            {
+              "id": "expires_at",
+              "displayName": "expires_at",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "dateTime",
+              "readOnly": false,
+              "removed": true
+            }
+          ],
+          "attemptToConvertTypes": false,
+          "convertFieldsToString": false
+        },
+        "options": {}
+      },
+      "type": "n8n-nodes-base.dataTable",
+      "typeVersion": 1.1,
+      "position": [
+        2464,
+        320
+      ],
+      "id": "111c3211-d0da-4cf9-8ff2-b695b97b6e6c",
+      "name": "Mark failed"
+    },
+    {
+      "parameters": {
+        "mode": "runOnceForEachItem",
+        "jsCode": "const g = (n) => { try { return $(n).isExecuted ? ($(n).first().json.error || null) : null; } catch (x) { return null; } };\nconst e = g('Gmail: send reply') || g('Gmail: create draft') || {};\nreturn { json: { _outcome: 'failed', _error: (e.message || JSON.stringify(e)).slice(0, 300) } };\n"
+      },
+      "id": "e5c96f60-9bb1-4db0-9544-287a8dd46acd",
+      "name": "Outcome: failed",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        2688,
+        320
+      ]
+    },
+    {
+      "parameters": {
+        "operation": "update",
+        "dataTableId": {
+          "__rl": true,
+          "value": "DATA_TABLE_ID",
+          "mode": "list",
+          "cachedResultName": "proposals",
+          "cachedResultUrl": "/projects/PROJECT_ID/datatables/DATA_TABLE_ID"
+        },
+        "filters": {
+          "conditions": [
+            {
+              "keyValue": "={{ $('Check proposal').first().json.row_id }}"
+            }
+          ]
+        },
+        "columns": {
+          "mappingMode": "defineBelow",
+          "value": {
+            "status": "editing"
+          },
+          "matchingColumns": [],
+          "schema": [
+            {
+              "id": "run_id",
+              "displayName": "run_id",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "readOnly": false,
+              "removed": true
+            },
+            {
+              "id": "version",
+              "displayName": "version",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "number",
+              "readOnly": false,
+              "removed": true
+            },
+            {
+              "id": "status",
+              "displayName": "status",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "readOnly": false,
+              "removed": false
+            },
+            {
+              "id": "source",
+              "displayName": "source",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "readOnly": false,
+              "removed": true
+            },
+            {
+              "id": "contact_id",
+              "displayName": "contact_id",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "readOnly": false,
+              "removed": true
+            },
+            {
+              "id": "deal_id",
+              "displayName": "deal_id",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "readOnly": false,
+              "removed": true
+            },
+            {
+              "id": "payload",
+              "displayName": "payload",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "readOnly": false,
+              "removed": true
+            },
+            {
+              "id": "notes_hash",
+              "displayName": "notes_hash",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "readOnly": false,
+              "removed": true
+            },
+            {
+              "id": "injection_flag",
+              "displayName": "injection_flag",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "boolean",
+              "readOnly": false,
+              "removed": true
+            },
+            {
+              "id": "expires_at",
+              "displayName": "expires_at",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "dateTime",
+              "readOnly": false,
+              "removed": true
+            }
+          ],
+          "attemptToConvertTypes": false,
+          "convertFieldsToString": false
+        },
+        "options": {}
+      },
+      "type": "n8n-nodes-base.dataTable",
+      "typeVersion": 1.1,
+      "position": [
+        2016,
+        480
+      ],
+      "id": "7152303a-49c4-4112-99bd-eaaf5d145d2c",
+      "name": "Mark editing"
+    },
+    {
+      "parameters": {
+        "resource": "draft",
+        "subject": "={{ $('Check proposal').first().json.p.subject }}",
+        "message": "={{ $('Check proposal').first().json.p.body }}",
+        "options": {
+          "sendTo": "={{ $('Check proposal').first().json.p.to }}"
+        }
+      },
+      "id": "cb031c77-199b-40ae-bc70-7bc637229cc8",
+      "name": "Gmail: create draft",
+      "type": "n8n-nodes-base.gmail",
+      "typeVersion": 2.1,
+      "position": [
+        2240,
+        480
+      ],
+      "credentials": {
+        "gmailOAuth2": {
+          "id": "",
+          "name": "Gmail"
+        }
+      },
+      "onError": "continueErrorOutput"
+    },
+    {
+      "parameters": {
+        "operation": "update",
+        "dataTableId": {
+          "__rl": true,
+          "value": "DATA_TABLE_ID",
+          "mode": "list",
+          "cachedResultName": "proposals",
+          "cachedResultUrl": "/projects/PROJECT_ID/datatables/DATA_TABLE_ID"
+        },
+        "filters": {
+          "conditions": [
+            {
+              "keyValue": "={{ $('Check proposal').first().json.row_id }}"
+            }
+          ]
+        },
+        "columns": {
+          "mappingMode": "defineBelow",
+          "value": {
+            "status": "drafted"
+          },
+          "matchingColumns": [],
+          "schema": [
+            {
+              "id": "run_id",
+              "displayName": "run_id",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "readOnly": false,
+              "removed": true
+            },
+            {
+              "id": "version",
+              "displayName": "version",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "number",
+              "readOnly": false,
+              "removed": true
+            },
+            {
+              "id": "status",
+              "displayName": "status",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "readOnly": false,
+              "removed": false
+            },
+            {
+              "id": "source",
+              "displayName": "source",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "readOnly": false,
+              "removed": true
+            },
+            {
+              "id": "contact_id",
+              "displayName": "contact_id",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "readOnly": false,
+              "removed": true
+            },
+            {
+              "id": "deal_id",
+              "displayName": "deal_id",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "readOnly": false,
+              "removed": true
+            },
+            {
+              "id": "payload",
+              "displayName": "payload",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "readOnly": false,
+              "removed": true
+            },
+            {
+              "id": "notes_hash",
+              "displayName": "notes_hash",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "readOnly": false,
+              "removed": true
+            },
+            {
+              "id": "injection_flag",
+              "displayName": "injection_flag",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "boolean",
+              "readOnly": false,
+              "removed": true
+            },
+            {
+              "id": "expires_at",
+              "displayName": "expires_at",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "dateTime",
+              "readOnly": false,
+              "removed": true
+            }
+          ],
+          "attemptToConvertTypes": false,
+          "convertFieldsToString": false
+        },
+        "options": {}
+      },
+      "type": "n8n-nodes-base.dataTable",
+      "typeVersion": 1.1,
+      "position": [
+        2464,
+        560
+      ],
+      "id": "e192922d-33e0-4a4e-94b0-e0e42bc2570c",
+      "name": "Mark drafted"
+    },
+    {
+      "parameters": {
+        "mode": "runOnceForEachItem",
+        "jsCode": "return { json: { _outcome: 'drafted' } };\n"
+      },
+      "id": "f1824b28-997a-41c6-a4fb-ee381c61014c",
+      "name": "Outcome: drafted",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        2688,
+        560
+      ]
+    },
+    {
+      "parameters": {
+        "operation": "update",
+        "dataTableId": {
+          "__rl": true,
+          "value": "DATA_TABLE_ID",
+          "mode": "list",
+          "cachedResultName": "proposals",
+          "cachedResultUrl": "/projects/PROJECT_ID/datatables/DATA_TABLE_ID"
+        },
+        "filters": {
+          "conditions": [
+            {
+              "keyValue": "={{ $('Check proposal').first().json.row_id }}"
+            }
+          ]
+        },
+        "columns": {
+          "mappingMode": "defineBelow",
+          "value": {
+            "status": "rejected"
+          },
+          "matchingColumns": [],
+          "schema": [
+            {
+              "id": "run_id",
+              "displayName": "run_id",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "readOnly": false,
+              "removed": true
+            },
+            {
+              "id": "version",
+              "displayName": "version",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "number",
+              "readOnly": false,
+              "removed": true
+            },
+            {
+              "id": "status",
+              "displayName": "status",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "readOnly": false,
+              "removed": false
+            },
+            {
+              "id": "source",
+              "displayName": "source",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "readOnly": false,
+              "removed": true
+            },
+            {
+              "id": "contact_id",
+              "displayName": "contact_id",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "readOnly": false,
+              "removed": true
+            },
+            {
+              "id": "deal_id",
+              "displayName": "deal_id",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "readOnly": false,
+              "removed": true
+            },
+            {
+              "id": "payload",
+              "displayName": "payload",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "readOnly": false,
+              "removed": true
+            },
+            {
+              "id": "notes_hash",
+              "displayName": "notes_hash",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "readOnly": false,
+              "removed": true
+            },
+            {
+              "id": "injection_flag",
+              "displayName": "injection_flag",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "boolean",
+              "readOnly": false,
+              "removed": true
+            },
+            {
+              "id": "expires_at",
+              "displayName": "expires_at",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "dateTime",
+              "readOnly": false,
+              "removed": true
+            }
+          ],
+          "attemptToConvertTypes": false,
+          "convertFieldsToString": false
+        },
+        "options": {}
+      },
+      "type": "n8n-nodes-base.dataTable",
+      "typeVersion": 1.1,
+      "position": [
+        2464,
+        752
+      ],
+      "id": "eb635f86-bba8-4c6c-a35e-528040f202b4",
+      "name": "Mark rejected"
+    },
+    {
+      "parameters": {
+        "mode": "runOnceForEachItem",
+        "jsCode": "return { json: { _outcome: 'rejected' } };\n"
+      },
+      "id": "4f57ba5a-2fc8-418d-b18f-48f986891737",
+      "name": "Outcome: rejected",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        2688,
+        752
+      ]
+    },
+    {
+      "parameters": {
+        "mode": "runOnceForEachItem",
+        "jsCode": "// Replace the Slack message (buttons disappear) with the outcome.\nconst c = $('Check proposal').first().json;\nconst p = c.p || {};\nconst esc = (s) => String(s ?? '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');\nconst who = `<@${c.user_id}>`;\nconst outcome = $json._outcome || 'done';\nconst head = {\n  sent: `✅ *Sent* to ${esc(p.full_name || p.to)} (${esc(p.to)}) by ${who}`,\n  drafted: `✏️ *Gmail draft created* for ${esc(p.full_name || p.to)} by ${who} — edit and send it from Gmail.`,\n  rejected: `❌ *Rejected* by ${who} — nothing was sent to ${esc(p.full_name || p.to)}.`,\n  failed: `⚠️ *Action failed* for ${esc(p.full_name || p.to)}: ${esc($json._error || 'unknown error')}. Nothing was sent. Reply manually.`\n}[outcome];\nconst blocks = [{ type: 'section', text: { type: 'mrkdwn', text: head } }];\nif (p.body && outcome !== 'rejected') blocks.push({ type: 'section', text: { type: 'mrkdwn', text: (`Subject: ${esc(p.subject)}\\n` + '```' + esc(p.body) + '```').slice(0, 2900) } });\nreturn { json: { method: 'chat.update', body: { channel: c.channel, ts: c.ts, text: head.replace(/[*_]/g, ''), blocks } } };\n"
+      },
+      "id": "a348135c-37bb-4d1e-9625-73837abd5977",
+      "name": "Build Slack update",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        2912,
+        416
+      ]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "={{ 'https://slack.com/api/' + $json.method }}",
+        "authentication": "predefinedCredentialType",
+        "nodeCredentialType": "slackApi",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify($json.body) }}",
+        "options": {
+          "timeout": 20000
+        }
+      },
+      "id": "0e2ec423-97a3-4c7d-9e6d-38b97a3c8dee",
+      "name": "Slack: update message",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        3136,
+        416
+      ],
+      "retryOnFail": true,
+      "maxTries": 2,
+      "waitBetweenTries": 1000,
+      "credentials": {
+        "slackApi": {
+          "id": "",
+          "name": "Slack Bot"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "content": "## Speed-to-lead · Slack actions\nReceives `stl_approve / stl_edit / stl_reject` button clicks forwarded by the Meeting to CRM Slack handler (Slack allows one Interactivity URL per app; the M2C handler already verifies the Slack signature).\n\n- **Send** → Gmail send → HubSpot `last_auto_reply_at` + note → Slack message updated\n- **Edit in Gmail** → Gmail draft (edit and send from Gmail)\n- **Reject** → nothing sent\n\nOnly `pending` proposals are processed (double clicks are safe). Webhook is protected by Header Auth (`STL internal key`).",
+        "height": 300,
+        "width": 520,
+        "color": 5
+      },
+      "id": "8ae9f796-6e95-4858-8681-ae4c2915c73a",
+      "name": "Sticky Note",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        0,
+        0
+      ]
+    }
+  ],
+  "connections": {
+    "Webhook (from M2C Slack handler)": {
+      "main": [
+        [
+          {
+            "node": "Config",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Config": {
+      "main": [
+        [
+          {
+            "node": "Parse action",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Parse action": {
+      "main": [
+        [
+          {
+            "node": "Load proposal",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Load proposal": {
+      "main": [
+        [
+          {
+            "node": "Check proposal",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Check proposal": {
+      "main": [
+        [
+          {
+            "node": "Proposal ok?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Proposal ok?": {
+      "main": [
+        [
+          {
+            "node": "Action",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Build reason reply",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Build reason reply": {
+      "main": [
+        [
+          {
+            "node": "Slack: reason",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Action": {
+      "main": [
+        [
+          {
+            "node": "Mark approving",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Mark editing",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Mark rejected",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Mark approving": {
+      "main": [
+        [
+          {
+            "node": "Gmail: send reply",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Gmail: send reply": {
+      "main": [
+        [
+          {
+            "node": "HS: mark replied",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Mark failed",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "HS: mark replied": {
+      "main": [
+        [
+          {
+            "node": "HS: note reply sent",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Mark sent",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "HS: note reply sent": {
+      "main": [
+        [
+          {
+            "node": "Mark sent",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Mark sent",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Mark sent": {
+      "main": [
+        [
+          {
+            "node": "Outcome: sent",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Outcome: sent": {
+      "main": [
+        [
+          {
+            "node": "Build Slack update",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Mark failed": {
+      "main": [
+        [
+          {
+            "node": "Outcome: failed",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Outcome: failed": {
+      "main": [
+        [
+          {
+            "node": "Build Slack update",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Mark editing": {
+      "main": [
+        [
+          {
+            "node": "Gmail: create draft",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Gmail: create draft": {
+      "main": [
+        [
+          {
+            "node": "Mark drafted",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Mark failed",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Mark drafted": {
+      "main": [
+        [
+          {
+            "node": "Outcome: drafted",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Outcome: drafted": {
+      "main": [
+        [
+          {
+            "node": "Build Slack update",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Mark rejected": {
+      "main": [
+        [
+          {
+            "node": "Outcome: rejected",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Outcome: rejected": {
+      "main": [
+        [
+          {
+            "node": "Build Slack update",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Build Slack update": {
+      "main": [
+        [
+          {
+            "node": "Slack: update message",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "pinData": {}
+}
