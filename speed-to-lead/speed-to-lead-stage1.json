@@ -1,0 +1,538 @@
+{
+  "name": "Speed-to-lead — Stage 1 (intake + HubSpot dedup)",
+  "nodes": [
+    {
+      "parameters": {
+        "content": "## Speed-to-lead — Stage 1: Intake & HubSpot dedup\n\n1. **Webhook** `POST /speed-to-lead` → replies `200 {\"ok\": true}` immediately.\n2. **Normalize lead** → one schema from WordPress/generic, Webflow, Typeform, HubSpot Forms. Message is plain data, never interpreted.\n3. **Email valid?** → invalid ends at *Invalid email* (stage 2: HubSpot task).\n4. **HubSpot: search contact** by email → if none and a non-free `company_domain` exists → **search company** by domain.\n5. **Dedup decision** → `next_action`: `new_lead` | `existing_contact` | `skip_reply_add_note` (auto-reply < 24h).\n6. **Switch** → placeholders for later stages.\n\nNo AI, no emails, no HubSpot writes. HubSpot errors → *HubSpot error*.\nCredential: HubSpot App Token (private app, scopes: crm.objects.contacts.read, crm.objects.companies.read).",
+        "height": 380,
+        "width": 560,
+        "color": 5
+      },
+      "id": "e0a8dc16-46a3-45c8-bc05-b593f83eea8b",
+      "name": "Sticky Note",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        784,
+        672
+      ]
+    },
+    {
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "speed-to-lead",
+        "options": {
+          "responseData": "{\"ok\": true}",
+          "responseHeaders": {
+            "entries": [
+              {
+                "name": "Content-Type",
+                "value": "application/json"
+              }
+            ]
+          }
+        }
+      },
+      "id": "ac14ebf7-2c86-4f31-9f80-c18bd37f3777",
+      "name": "Webhook",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2,
+      "position": [
+        864,
+        1280
+      ]
+    },
+    {
+      "parameters": {
+        "mode": "runOnceForEachItem",
+        "jsCode": "// Normalize lead — runs once per item. Message text is treated strictly as data.\nconst input = $json || {};\nconst body = (input.body && typeof input.body === 'object') ? input.body : {};\nconst headers = (input.headers && typeof input.headers === 'object') ? input.headers : {};\n\nconst clean = (v) => {\n  if (v === undefined || v === null) return null;\n  if (Array.isArray(v)) v = v.filter(x => x !== null && x !== undefined && typeof x !== 'object').join(', ');\n  else if (typeof v === 'object') return null;\n  const s = String(v).trim();\n  return s === '' ? null : s;\n};\nconst normKey = (k) => String(k || '').toLowerCase().replace(/[^a-z0-9]+/g, '_').replace(/^_+|_+$/g, '');\n\nconst ALIASES = {\n  email: ['email', 'e_mail', 'your_email', 'email_address', 'emailaddress', 'your_email_address', 'work_email', 'business_email', 'mail'],\n  first_name: ['first_name', 'firstname', 'fname', 'given_name', 'your_first_name', 'first'],\n  last_name: ['last_name', 'lastname', 'lname', 'surname', 'family_name', 'your_last_name', 'last'],\n  full_name: ['name', 'full_name', 'fullname', 'your_name', 'contact_name', 'your_full_name'],\n  company: ['company', 'company_name', 'companyname', 'organization', 'organisation', 'business', 'business_name', 'your_company', 'agency', 'agency_name'],\n  website: ['website', 'url', 'website_url', 'web', 'site', 'company_website', 'your_website', 'domain', 'company_url'],\n  message: ['message', 'comments', 'comment', 'msg', 'your_message', 'description', 'details', 'how_can_we_help', 'how_can_we_help_you', 'notes', 'inquiry', 'enquiry', 'project_details'],\n  phone: ['phone', 'phone_number', 'phonenumber', 'mobile', 'mobilephone', 'mobile_phone', 'tel', 'telephone', 'your_phone', 'cell']\n};\nconst FUZZY = [ // fallback when no exact alias matched\n  ['email', /e_?mail/], ['phone', /phone|mobile|tel/], ['website', /website|url/],\n  ['company', /company|organi[sz]ation/], ['message', /message|comment/],\n  ['first_name', /first/], ['last_name', /last_?name|surname/], ['full_name', /name/]\n];\nconst canonical = (k) => {\n  const n = normKey(k);\n  for (const [field, list] of Object.entries(ALIASES)) if (list.includes(n)) return field;\n  for (const [field, re] of FUZZY) if (re.test(n)) return field;\n  return null;\n};\n\nconst out = { first_name: null, last_name: null, full_name: null, email: null, company: null, website: null, message: null, phone: null };\nconst put = (field, value) => {\n  const v = clean(value);\n  if (field && v !== null && out[field] === null) out[field] = v;\n};\nconst mapObject = (obj) => {\n  for (const [k, v] of Object.entries(obj || {})) put(canonical(k), v);\n};\n\n// ---- Detect source + extract ----\nlet source = 'generic';\nconst fr = body.form_response;\nif (fr && Array.isArray(fr.answers)) {\n  source = 'typeform';\n  const defs = {};\n  for (const f of ((fr.definition && fr.definition.fields) || [])) defs[f.id] = f;\n  const unmatchedShort = [];\n  for (const a of fr.answers) {\n    const field = a.field || {};\n    const value = a.email ?? a.text ?? a.url ?? a.phone_number ?? a.number ?? (a.choice && a.choice.label) ??\n      (a.choices && a.choices.labels) ?? (typeof a.boolean === 'boolean' ? String(a.boolean) : null);\n    const title = (defs[field.id] && defs[field.id].title) || field.title || null;\n    let target = canonical(field.ref) || (title ? canonical(title) : null);\n    if (!target) {\n      if (a.type === 'email' || field.type === 'email') target = 'email';\n      else if (a.type === 'url' || field.type === 'website') target = 'website';\n      else if (a.type === 'phone_number' || field.type === 'phone_number') target = 'phone';\n      else if (field.type === 'long_text') target = 'message';\n      else if (field.type === 'short_text') { unmatchedShort.push(value); continue; }\n    }\n    put(target, value);\n  }\n  for (const v of unmatchedShort) { // first unmatched short_text → name, next → company\n    if (out.full_name === null && out.first_name === null) put('full_name', v);\n    else put('company', v);\n  }\n} else if (Array.isArray(body.fields) && body.fields.some(f => f && typeof f === 'object' && 'name' in f && 'value' in f)) {\n  source = 'hubspot';\n  for (const f of body.fields) if (f && typeof f === 'object') put(canonical(f.name), f.value);\n} else if ((body.payload && body.payload.data && typeof body.payload.data === 'object') ||\n           (body.data && typeof body.data === 'object' && !Array.isArray(body.data))) {\n  source = 'webflow';\n  mapObject((body.payload && body.payload.data) || body.data);\n} else {\n  const ua = String(headers['user-agent'] || '');\n  const keys = Object.keys(body);\n  const wp = /wordpress/i.test(ua) || keys.some(k => /^(_wpcf7|wpforms|gform|_wp|your-)/i.test(k)) ||\n             'wpforms' in body || ('form_id' in body && 'entry_id' in body);\n  source = wp ? 'wordpress' : 'generic';\n  if (body.wpforms && typeof body.wpforms === 'object' && body.wpforms.fields) mapObject(body.wpforms.fields);\n  mapObject(body);\n}\n\n// ---- Names ----\nif (out.full_name && !out.first_name && !out.last_name) {\n  const parts = out.full_name.split(/\\s+/);\n  out.first_name = parts.shift() || null;\n  out.last_name = parts.length ? parts.join(' ') : null;\n}\nif (!out.full_name && (out.first_name || out.last_name)) out.full_name = [out.first_name, out.last_name].filter(Boolean).join(' ');\n\n// ---- Email ----\nconst email = out.email ? out.email.toLowerCase().trim() : null;\nconst EMAIL_RE = /^[a-z0-9.!#$%&'*+/=?^_`{|}~-]+@[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)*\\.[a-z]{2,}$/;\nconst email_valid = !!email && !/\\s/.test(email) && (email.match(/@/g) || []).length === 1 && EMAIL_RE.test(email);\nconst email_domain = email && (email.match(/@/g) || []).length === 1 ? (email.split('@')[1] || null) : null;\n\nconst FREE = new Set(['gmail', 'googlemail', 'yahoo', 'ymail', 'outlook', 'hotmail', 'live', 'msn', 'icloud', 'me', 'mac', 'proton', 'protonmail', 'pm', 'aol']);\nconst is_free_email = !!email_domain && FREE.has(email_domain.split('.')[0]);\n\n// ---- Website ----\nconst hostFrom = (s) => {\n  if (!s) return null;\n  let h = String(s).trim().toLowerCase().replace(/^[a-z][a-z0-9+.-]*:\\/\\//, '').replace(/^\\/\\//, '');\n  h = h.split(/[/?#]/)[0].replace(/^.*@/, '').replace(/:\\d+$/, '').replace(/^www\\./, '').replace(/\\.$/, '');\n  return /^[a-z0-9-]+(\\.[a-z0-9-]+)*\\.[a-z]{2,}$/.test(h) ? h : null;\n};\nconst webHost = hostFrom(out.website);\nconst website = webHost ? `https://${webHost}` : null;\nconst company_domain = webHost || (email_valid && !is_free_email ? email_domain : null);\n\nconst message = out.message ? (out.message.length > 3000 ? out.message.slice(0, 3000) : out.message) : null;\n\nreturn {\n  json: {\n    first_name: out.first_name,\n    last_name: out.last_name,\n    full_name: out.full_name || null,\n    email,\n    email_valid,\n    email_domain,\n    company: out.company,\n    website,\n    company_domain,\n    is_free_email,\n    message,\n    phone: out.phone,\n    source,\n    received_at: new Date().toISOString(),\n    raw: input.body ?? null\n  }\n};\n"
+      },
+      "id": "fe831bc1-6c4f-4240-b38f-c9f325436b02",
+      "name": "Normalize lead",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1088,
+        1280
+      ]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "437117e8-0166-427e-ae82-1aed137571be",
+              "leftValue": "={{ $json.email_valid }}",
+              "rightValue": "",
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "86cd7cf6-662a-4ae1-ac87-5c44b12af918",
+      "name": "Email valid?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        1312,
+        1280
+      ]
+    },
+    {
+      "parameters": {
+        "assignments": {
+          "assignments": [
+            {
+              "id": "1477ea9f-a2ec-4439-b310-55b87cfef885",
+              "name": "status",
+              "value": "invalid_email",
+              "type": "string"
+            },
+            {
+              "id": "8ec543b1-7f18-44b3-9327-5f70d5c042ca",
+              "name": "reason",
+              "value": "={{ $json.email ? 'Email failed validation: ' + $json.email : 'No email field found in submission' }}",
+              "type": "string"
+            }
+          ]
+        },
+        "includeOtherFields": true,
+        "options": {}
+      },
+      "id": "be2387bd-5a77-4224-b5ea-6aeb4b139dad",
+      "name": "Invalid email",
+      "type": "n8n-nodes-base.set",
+      "typeVersion": 3.4,
+      "position": [
+        1536,
+        1376
+      ]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "https://api.hubapi.com/crm/v3/objects/contacts/search",
+        "authentication": "predefinedCredentialType",
+        "nodeCredentialType": "hubspotAppToken",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ filterGroups: [{ filters: [{ propertyName: 'email', operator: 'EQ', value: $json.email }] }], properties: ['email','firstname','lastname','company','lifecyclestage','hs_lead_status','last_auto_reply_at'], limit: 1 }) }}",
+        "options": {
+          "timeout": 15000
+        }
+      },
+      "id": "93b07e86-d8f6-4106-9daa-a971fbd507b5",
+      "name": "HubSpot: search contact",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        1536,
+        1184
+      ],
+      "retryOnFail": true,
+      "maxTries": 2,
+      "waitBetweenTries": 1000,
+      "credentials": {
+        "hubspotAppToken": {
+          "id": "",
+          "name": "HubSpot App Token"
+        }
+      },
+      "onError": "continueErrorOutput"
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "be132742-d2e6-47c8-9421-2643b55b7552",
+              "leftValue": "={{ (($json.total ?? ($json.results || []).length) === 0) && !!$('Normalize lead').item.json.company_domain && !($('Normalize lead').item.json.is_free_email && $('Normalize lead').item.json.company_domain === $('Normalize lead').item.json.email_domain) }}",
+              "rightValue": "",
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "78d1de50-597e-4c40-b3e5-72b91c605059",
+      "name": "Need company lookup?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        1760,
+        992
+      ]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "https://api.hubapi.com/crm/v3/objects/companies/search",
+        "authentication": "predefinedCredentialType",
+        "nodeCredentialType": "hubspotAppToken",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ filterGroups: [{ filters: [{ propertyName: 'domain', operator: 'EQ', value: $('Normalize lead').item.json.company_domain }] }], properties: ['domain','name'], limit: 1 }) }}",
+        "options": {
+          "timeout": 15000
+        }
+      },
+      "id": "4a99d746-0bf8-44f8-880e-b0780a2bb3ca",
+      "name": "HubSpot: search company",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        1984,
+        920
+      ],
+      "retryOnFail": true,
+      "maxTries": 2,
+      "waitBetweenTries": 1000,
+      "credentials": {
+        "hubspotAppToken": {
+          "id": "",
+          "name": "HubSpot App Token"
+        }
+      },
+      "onError": "continueErrorOutput"
+    },
+    {
+      "parameters": {
+        "mode": "runOnceForEachItem",
+        "jsCode": "// Dedup decision — merges HubSpot search results into the normalized lead.\nconst lead = $('Normalize lead').item.json;\nconst contactRes = $('HubSpot: search contact').item.json || {};\nlet companyRes = null;\ntry {\n  if ($('HubSpot: search company').isExecuted) companyRes = $('HubSpot: search company').item.json || null;\n} catch (e) { companyRes = null; }\n\nconst contact = Array.isArray(contactRes.results) && contactRes.results.length ? contactRes.results[0] : null;\nconst company = companyRes && Array.isArray(companyRes.results) && companyRes.results.length ? companyRes.results[0] : null;\nconst props = (contact && contact.properties) || {};\n\n// last_auto_reply_at: custom property, may be missing / empty / epoch ms / ISO\nconst parseTs = (v) => {\n  if (v === undefined || v === null || String(v).trim() === '') return null;\n  const s = String(v).trim();\n  const t = /^\\d+$/.test(s) ? Number(s) : Date.parse(s);\n  return Number.isFinite(t) ? t : null;\n};\nconst lastReply = parseTs(props.last_auto_reply_at);\nconst now = Date.now();\nconst replied_within_24h = lastReply !== null && (now - lastReply) < 24 * 3600 * 1000 && lastReply <= now + 5 * 60 * 1000;\n\nconst contact_exists = !!contact;\nconst next_action = contact_exists ? (replied_within_24h ? 'skip_reply_add_note' : 'existing_contact') : 'new_lead';\n\nreturn {\n  json: {\n    ...lead,\n    contact_exists,\n    hubspot_contact_id: contact ? String(contact.id) : null,\n    hubspot_contact: contact ? {\n      email: props.email ?? null, firstname: props.firstname ?? null, lastname: props.lastname ?? null,\n      company: props.company ?? null, lifecyclestage: props.lifecyclestage ?? null,\n      hs_lead_status: props.hs_lead_status ?? null, last_auto_reply_at: props.last_auto_reply_at ?? null\n    } : null,\n    company_exists: !!company,\n    hubspot_company_id: company ? String(company.id) : null,\n    company_lookup_done: companyRes !== null,\n    last_auto_reply_at: lastReply !== null ? new Date(lastReply).toISOString() : null,\n    replied_within_24h,\n    next_action\n  }\n};\n"
+      },
+      "id": "58ded6ce-9b04-4c8f-a96d-87b18d50f284",
+      "name": "Dedup decision",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        2208,
+        992
+      ]
+    },
+    {
+      "parameters": {
+        "rules": {
+          "values": [
+            {
+              "conditions": {
+                "options": {
+                  "caseSensitive": true,
+                  "leftValue": "",
+                  "typeValidation": "strict",
+                  "version": 2
+                },
+                "conditions": [
+                  {
+                    "id": "7c59d8ed-5191-4a1e-9926-02d5f7b05dc6",
+                    "leftValue": "={{ $json.next_action }}",
+                    "rightValue": "new_lead",
+                    "operator": {
+                      "type": "string",
+                      "operation": "equals"
+                    }
+                  }
+                ],
+                "combinator": "and"
+              },
+              "renameOutput": true,
+              "outputKey": "new_lead"
+            },
+            {
+              "conditions": {
+                "options": {
+                  "caseSensitive": true,
+                  "leftValue": "",
+                  "typeValidation": "strict",
+                  "version": 2
+                },
+                "conditions": [
+                  {
+                    "id": "8764ffc7-1b35-4085-acf5-f3c9752386a2",
+                    "leftValue": "={{ $json.next_action }}",
+                    "rightValue": "existing_contact",
+                    "operator": {
+                      "type": "string",
+                      "operation": "equals"
+                    }
+                  }
+                ],
+                "combinator": "and"
+              },
+              "renameOutput": true,
+              "outputKey": "existing_contact"
+            },
+            {
+              "conditions": {
+                "options": {
+                  "caseSensitive": true,
+                  "leftValue": "",
+                  "typeValidation": "strict",
+                  "version": 2
+                },
+                "conditions": [
+                  {
+                    "id": "b4aaf3e3-e98f-455d-94c6-8b8812ad1c61",
+                    "leftValue": "={{ $json.next_action }}",
+                    "rightValue": "skip_reply_add_note",
+                    "operator": {
+                      "type": "string",
+                      "operation": "equals"
+                    }
+                  }
+                ],
+                "combinator": "and"
+              },
+              "renameOutput": true,
+              "outputKey": "skip_reply_add_note"
+            }
+          ]
+        },
+        "options": {}
+      },
+      "id": "5cd8992c-da92-49ea-8bc6-a4ab1028d244",
+      "name": "Route by next_action",
+      "type": "n8n-nodes-base.switch",
+      "typeVersion": 3.2,
+      "position": [
+        2432,
+        976
+      ]
+    },
+    {
+      "parameters": {},
+      "id": "6e391446-cb25-4614-b42b-052b7eaf1482",
+      "name": "Stage 2 · New lead (qualify + reply)",
+      "type": "n8n-nodes-base.noOp",
+      "typeVersion": 1,
+      "position": [
+        2656,
+        896
+      ]
+    },
+    {
+      "parameters": {},
+      "id": "3f109b66-ab7c-4464-862f-c77378aefa21",
+      "name": "Stage 2 · Existing contact (update + reply)",
+      "type": "n8n-nodes-base.noOp",
+      "typeVersion": 1,
+      "position": [
+        2656,
+        1088
+      ]
+    },
+    {
+      "parameters": {},
+      "id": "349f0ecf-147a-43f5-8594-87ab0099838c",
+      "name": "Stage 2 · Skip reply, add note",
+      "type": "n8n-nodes-base.noOp",
+      "typeVersion": 1,
+      "position": [
+        2656,
+        1280
+      ]
+    },
+    {
+      "parameters": {
+        "assignments": {
+          "assignments": [
+            {
+              "id": "de8279c2-78b5-494f-834e-398f52c1bf93",
+              "name": "status",
+              "value": "hubspot_error",
+              "type": "string"
+            },
+            {
+              "id": "49057202-289c-4621-b8b8-da0960a714b2",
+              "name": "error_message",
+              "value": "={{ $json.error?.message ?? $json.message ?? 'HubSpot request failed' }}",
+              "type": "string"
+            },
+            {
+              "id": "bc2e990f-47cc-47ed-a95b-e0f90bcd3934",
+              "name": "error_http_code",
+              "value": "={{ String($json.error?.httpCode ?? $json.error?.status ?? '') }}",
+              "type": "string"
+            },
+            {
+              "id": "4f17041a-c20d-4ea2-8687-aff67f1dc3fc",
+              "name": "lead",
+              "value": "={{ $('Normalize lead').item.json }}",
+              "type": "object"
+            },
+            {
+              "id": "d73b64d2-a3ef-404c-9e2b-8a88e6049505",
+              "name": "failed_at",
+              "value": "={{ $now.toUTC().toISO() }}",
+              "type": "string"
+            }
+          ]
+        },
+        "options": {}
+      },
+      "id": "6c72d73d-431a-498d-b56d-481b0a420248",
+      "name": "HubSpot error",
+      "type": "n8n-nodes-base.set",
+      "typeVersion": 3.4,
+      "position": [
+        2208,
+        1184
+      ]
+    }
+  ],
+  "connections": {
+    "Webhook": {
+      "main": [
+        [
+          {
+            "node": "Normalize lead",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Normalize lead": {
+      "main": [
+        [
+          {
+            "node": "Email valid?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Email valid?": {
+      "main": [
+        [
+          {
+            "node": "HubSpot: search contact",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Invalid email",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "HubSpot: search contact": {
+      "main": [
+        [
+          {
+            "node": "Need company lookup?",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "HubSpot error",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Need company lookup?": {
+      "main": [
+        [
+          {
+            "node": "HubSpot: search company",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Dedup decision",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "HubSpot: search company": {
+      "main": [
+        [
+          {
+            "node": "Dedup decision",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "HubSpot error",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Dedup decision": {
+      "main": [
+        [
+          {
+            "node": "Route by next_action",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Route by next_action": {
+      "main": [
+        [
+          {
+            "node": "Stage 2 · New lead (qualify + reply)",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Stage 2 · Existing contact (update + reply)",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Stage 2 · Skip reply, add note",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "pinData": {}
+}
