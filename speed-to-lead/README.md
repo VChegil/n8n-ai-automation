@@ -1,29 +1,27 @@
 # Every inbound lead gets a personal reply in about 2 minutes
 
-A lead fills in the contact form on your site. Within about 2 minutes the agent has qualified it, updated HubSpot without duplicates, and drafted a short personal reply with your booking link. You approve the reply in Slack with one click.
+When a lead fills in the contact form on your site, the agent qualifies it, updates HubSpot without creating duplicates, and drafts a short reply with your booking link. About 2 minutes later the draft is in Slack, and you send it with one click.
 
 *Demo video: coming soon.*
 
 ### The problem
 
-- **Leads wait for a reply.** A form comes in on Friday evening and gets an answer on Monday. By then the lead has already booked a call with another agency.
-- **Nobody types it into the CRM.** Form leads live in an inbox, so HubSpot has no contact, no deal and no reminder to call back.
-- **Duplicates and double emails.** The same person submits twice, and the team creates two contacts or sends two replies.
+- Leads wait for a reply. A form that comes in on Friday evening gets answered on Monday, and by then the lead may have booked a call with another agency.
+- Form leads stay in the inbox. Nobody copies them into HubSpot, so there is no contact, no deal and no reminder to call back.
+- The same person submits the form twice, and the team ends up with two contacts or sends two replies.
 
 ### The result
 
-- **A reply in about 2 minutes instead of hours.** Hot leads get a personal email with your calendar link while they are still on your site.
-- **HubSpot is filled in for you.** Contact, company, deal for hot and warm leads, a note with the AI's reasoning, and a "reply" task with a due date.
-- **No duplicates, nothing overwritten.** Existing contacts are found by email, companies by domain. Only empty fields are filled in. A repeat form within 24 hours gets a note, not a second email.
+- Hot leads get a personal email with your calendar link while they are still on your site, instead of hours later.
+- HubSpot is filled in for you: the contact, the company, a deal for hot and warm leads, a note with the AI's reasoning, and a reply task with a due date.
+- Existing contacts are matched by email and companies by domain. The agent only fills in empty fields. If someone submits again within 24 hours, they get a note in HubSpot and no second email.
 
 ### Why you can trust it
 
-- **A human approves every reply** in Slack (Send / Edit in Gmail / Reject). Auto-send exists but is off by default.
-- **The AI never writes the final rules.** Code checks every reply: no prices, no timelines or guarantees, no links except your calendar and website, recipient always taken from the form.
-- **Any red flag means human review.** Prompt-injection attempts, suspicious links or broken AI output never go out automatically.
-- **11/11 eval cases pass, two runs in a row.** The eval runner uses the same logic as the live agent and checks that both are in sync.
-
----
+- You approve every reply in Slack with Send, Edit in Gmail or Reject. Auto-send exists, but it is off by default.
+- Code checks every reply before it can go out. Prices, timelines, guarantees and any link other than your calendar or website are blocked, and the recipient always comes from the form.
+- If anything looks wrong (a prompt-injection attempt, a suspicious link, broken AI output), the reply waits for a person.
+- 11 of 11 eval cases pass, two runs in a row. The eval runner uses the same logic as the live agent and checks that the two stay in sync.
 
 ## How it works
 
@@ -42,12 +40,12 @@ flowchart LR
     HS -. any error .-> TG[Telegram alert]
 ```
 
-1. **Intake.** The webhook answers the form with `200 {"ok": true}` at once, so the website never hangs or resends the lead. The work continues in the background (10–30 seconds).
+1. **Intake.** The webhook answers the form with `200 {"ok": true}` right away, so the website doesn't hang or resend the lead. The rest runs in the background and takes 10 to 30 seconds.
 2. **Normalize.** WordPress / generic forms, Webflow, Typeform and HubSpot Forms are mapped to one format: name, email, company, website, message. An invalid email creates a "check manually" task in HubSpot and stops there.
 3. **Dedup.** The agent searches HubSpot for the contact by email and the company by domain (free email domains skipped), then picks `new_lead`, `existing_contact` or `skip_reply_add_note` (already replied less than 24 hours ago).
-4. **Qualify.** Regex pre-guardrails flag risks without AI (injection phrases, foreign emails, short links, empty message). Claude Haiku returns category, score 1–10 and a reason. The lead's text is passed inside `<lead_data>` as data, not instructions. Broken or invalid output becomes `needs_review`, so the lead is never lost.
+4. **Qualify.** Regex pre-guardrails flag risks before any AI call: injection phrases, foreign email addresses, short links, an empty message. Claude Haiku then returns a category, a score from 1 to 10 and a reason. The lead's text is wrapped in `<lead_data>` and treated as data. If Claude's output is broken or invalid, the lead is marked `needs_review` and goes to a person.
 5. **Write to HubSpot.** New lead: contact, company (the one HubSpot auto-creates from the domain, so no duplicates), deal for hot and warm, note, task (hot: reply in 1 hour, others: 24 hours). Existing contact: only empty fields are filled in.
-6. **Reply.** Claude writes 3–5 sentences with your calendar link. Code checks the text, then the draft goes to Slack for approval. Auto-send only if the lead is hot, has no risk flags, passes every check and `auto_reply_enabled = true`.
+6. **Reply.** Claude writes 3 to 5 sentences with your calendar link. Code checks the text, and the draft goes to Slack for approval. The agent sends on its own only when the lead is hot, has no risk flags, passes every check, and `auto_reply_enabled = true`.
 
 ## Security
 
@@ -70,9 +68,9 @@ flowchart LR
 - **11 cases:** 2 hot, 1 warm, 2 cold, 2 spam, 2 prompt injection, 1 non-English, 1 invalid email.
 - **Checks:** category, risk flags (and no false alarms), reply drafted or not, calendar link present, no prices / timelines / foreign links, recipient = form email, no confirmed start date, reply language.
 - **Sync check:** before scoring, the runner reads both workflows through the n8n API and reports any copied node that differs from the live agent.
-- **Current result: 11/11**, two runs in a row. Summary goes to Telegram.
+- **Current result:** 11/11, two runs in a row. The summary goes to Telegram.
 
-Tested by hand (needs HubSpot): duplicate contact, repeat form within 24 hours, all three Slack buttons, HubSpot errors → Telegram.
+Tested by hand, because these need HubSpot: a duplicate contact, a repeat form within 24 hours, all three Slack buttons, and HubSpot errors reaching Telegram.
 
 ## Shared Slack app with Meeting to CRM
 
